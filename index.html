@@ -269,8 +269,16 @@ async function loadClasses() {
     const rng = await (await graph(itemPath(p) + `/workbook/worksheets('${encodeURIComponent(sheet)}')/usedRange(valuesOnly=true)`)).json();
     return parseGrid(rng.values);
   }
-  const meta = await (await graph(itemPath(p) + "?$select=id,@microsoft.graph.downloadUrl")).json();
-  const text = await (await fetch(meta["@microsoft.graph.downloadUrl"])).text();
+  // Ask OneDrive for the file and its download link; fall back to the /content endpoint.
+  const meta = await (await graph(itemPath(p))).json();
+  if (meta.folder) throw new Error(`"${p}" is a folder, not a file — check studentsPath in the settings.`);
+  const url = meta["@microsoft.graph.downloadUrl"];
+  const text = url
+    ? await (await fetch(url, { cache: "no-store" })).text()
+    : await (await graph(itemPath(p) + "/content")).text();
+  if (/^\s*(<!doctype|<html|<\?xml|\{\\rtf)/i.test(text))
+    throw new Error(`"${p}" doesn't look like a plain-text list (it contains web-page or rich-text code). ` +
+      "Open it in OneDrive and check it contains only the [Class] headings and names.");
   return parseText(text);
 }
 
