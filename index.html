@@ -10,6 +10,7 @@
 <meta name="theme-color" content="#1d1d1f">
 <title>Ju-Jitsu Attendance</title>
 <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.mini.min.js"></script>
 <style>
   :root {
     --bg: #f4f4f6; --card: #fff; --ink: #1d1d1f; --muted: #6e6e73; --line: #e3e3e8;
@@ -111,9 +112,14 @@
    OneDrive ("My files"). */
 const CONFIG = {
   clientId:       "60fd39b2-d806-4551-8ac3-582b2d2809b6",   // from the Azure app registration (see setup guide)
-  studentsPath:   "JuJitsu/students.txt",        // .txt with [Class] headings, or .xlsx with one column per class
-  attendancePath: "JuJitsu/Attendance.xlsx",     // workbook containing the table below
-  tableName:      "Attendance",                  // Excel table: Date | Day | Time | Class | Student | Attended | Payment
+  studentsPath:   "phil&dave/mcr-class/students.txt", // .txt with [Class] headings, or .xlsx with one column per class
+  // A new workbook is made in this folder the first time the app is opened each month.
+  attendanceFolder: "phil&dave/mcr-class",
+  // {YYYY} = year, {MM} = month number, {Month} = month name  →  "Attendance 2026-12 December.xlsx"
+  monthlyFileName:  "Attendance {YYYY}-{MM} {Month}.xlsx",
+  sheetName:      "Register",                    // sheet the rows go on (a "Summary" sheet totals the income)
+  tableName:      "Attendance",                  // Excel table: Date | Day | Time | Class | Student | Attended | Payment | Amount
+  currency:       "£",
   className:      "Ju-Jitsu Attendance",
   logAbsentees:   false,                         // true = also write a "No" row for class members not ticked
   // When each class runs. Used to open the right class automatically.
@@ -131,7 +137,11 @@ const CONFIG = {
 const SCOPES = ["User.Read", "Files.ReadWrite"];
 const GRAPH = "https://graph.microsoft.com/v1.0";
 const DEMO = !CONFIG.clientId || CONFIG.clientId.startsWith("PASTE");
-const DEMO_FILE = `[Monday Junior]
+const DEMO_FILE = `[Prices]
+Junior = 5
+Senior = 7
+
+[Monday Junior]
 Alfie Brooks
 Ava Patel
 Freya Holt
@@ -165,6 +175,7 @@ let classes = {};     // class name -> [student names]
 let current = "";     // selected class
 let students = [];    // names in the selected class
 let state = {};       // name -> { on: bool, online: bool } for the selected class
+let prices = {};      // lower-case key from the [Prices] section -> price per student
 
 /* ---------- dates (taken from the device) ---------- */
 function nowInfo() {
@@ -213,13 +224,14 @@ async function getToken() {
 async function graph(path, opts = {}) {
   const t = await getToken();
   const headers = { Authorization: "Bearer " + t };
-  if (opts.body) headers["Content-Type"] = "application/json";
+  if (opts.body) headers["Content-Type"] = opts.contentType || "application/json";
   const r = await fetch(GRAPH + path, { ...opts, headers });
   if (!r.ok) {
     let m = r.statusText;
     try { m = (await r.json()).error.message; } catch {}
     if (r.status === 404) m = "File or table not found — check the paths in the settings. (" + m + ")";
-    throw new Error(m);
+    const err = new Error(m); err.status = r.status;
+    throw err;
   }
   return r;
 }
@@ -235,30 +247,140 @@ function addName(map, cls, n) {
   (map[cls] ||= []);
   if (!map[cls].some(x => x.toLowerCase() === n.toLowerCase())) map[cls].push(n);
 }
+/* Prices: a [Prices] section with lines like "Junior = 5" or "Senior: £7.50".
+   The key can be a whole class name ("Monday Junior = 5") or a word in the class name
+   ("Junior = 5" covers Monday Junior and Thursday Junior). "Adult" and "Senior" mean the same. */
+const PRICE_HEAD = /^(prices?|costs?|fees?)$/i;
+function addPrice(map, line) {
+  const m = clean(line).match(/^(.+?)\s*[=:,\-–]?\s*£?\s*(\d+(?:\.\d{1,2})?)\s*$/);
+  if (m) map[m[1].trim().toLowerCase()] = +m[2];
+}
+function priceFor(cls) {
+  const c = cls.toLowerCase(), words = c.split(/\s+/);
+  if (c in prices) return prices[c];
+  const alias = { adult: "senior", adults: "senior", senior: "adult", seniors: "adult" };
+  for (const [k, v] of Object.entries(prices))
+    if (words.includes(k) || words.includes(alias[k])) return v;
+  return null;
+}
+const money = n => CONFIG.currency + Number(n).toFixed(2);
+
 /* Text file: a line like [Monday Junior] starts a section; names follow, one per line.
    A student can appear under several sections. With no headings, everyone goes in one list. */
 function parseText(text) {
-  const map = {};
-  let cls = ALL;
+  const map = {}, pr = {};
+  let cls = ALL, inPrices = false;
   text.split(/\r?\n/).forEach(line => {
     const h = line.match(/^\s*\[(.+?)\]\s*$/);
-    if (h) { cls = h[1].trim(); map[cls] ||= []; return; }
+    if (h) {
+      inPrices = PRICE_HEAD.test(h[1].trim());
+      if (!inPrices) { cls = h[1].trim(); map[cls] ||= []; }
+      return;
+    }
+    if (inPrices) return addPrice(pr, line);
     const n = clean(line.split(",")[0]);
     if (n && !isHeaderWord(n)) addName(map, cls, n);
   });
   if (map[ALL] && !map[ALL].length) delete map[ALL];
-  return map;
+  return { classes: map, prices: pr };
 }
-/* Excel file: row 1 holds the class names (one per column), names listed underneath. */
+/* Excel file: row 1 holds the class names (one per column), names listed underneath.
+   A column headed "Prices" holds lines like "Junior = 5". */
 function parseGrid(rows) {
-  const map = {}, head = (rows[0] || []).map(clean);
+  const map = {}, pr = {}, head = (rows[0] || []).map(clean);
   head.forEach((h, c) => {
     if (!h) return;
+    if (PRICE_HEAD.test(h)) return rows.slice(1).forEach(r => r[c] && addPrice(pr, String(r[c])));
     const cls = isHeaderWord(h) ? ALL : h;
     map[cls] ||= [];
     rows.slice(1).forEach(r => addName(map, cls, r[c]));
   });
-  return map;
+  return { classes: map, prices: pr };
+}
+
+/* ---------- monthly workbook ---------- */
+const HEADERS = ["Date", "Day", "Time", "Class", "Student", "Attended", "Payment", "Amount"];
+function monthFilePath(d = new Date()) {
+  const name = CONFIG.monthlyFileName
+    .replace("{YYYY}", d.getFullYear())
+    .replace("{MM}", String(d.getMonth() + 1).padStart(2, "0"))
+    .replace("{Month}", d.toLocaleDateString("en-GB", { month: "long" }));
+  return CONFIG.attendanceFolder.replace(/\/+$/, "") + "/" + name;
+}
+const fileName = p => p.split("/").pop();
+
+/* Make sure this month's workbook exists; create it if not. Returns { path, created }. */
+async function ensureMonthFile(d = new Date()) {
+  const path = monthFilePath(d), key = "monthFile-" + path;
+  if (DEMO || store.get(key, false)) return { path, created: false };
+  let created = false;
+  try { await graph(itemPath(path)); }
+  catch (e) {
+    if (e.status !== 404) throw e;
+    created = await createMonthFile(path, d);
+  }
+  store.set(key, true);
+  return { path, created };
+}
+
+async function createMonthFile(path, d) {
+  if (!window.XLSX) throw new Error("Couldn't load the Excel library needed to create this month's file — check your internet connection.");
+  const S = CONFIG.sheetName, ref = col => `'${S}'!${col}:${col}`, fmt = CONFIG.currency + "#,##0.00";
+
+  // Register sheet: just the headings. The table is made when the first class is saved.
+  const reg = XLSX.utils.aoa_to_sheet([HEADERS]);
+  reg["!cols"] = [11, 10, 7, 18, 22, 9, 9, 9].map(wch => ({ wch }));
+
+  // Summary sheet: one row per class, totals worked out by Excel from the Register sheet.
+  const names = Object.keys(classes).filter(n => n !== ALL);
+  if (!names.length) CONFIG.schedule.forEach(s => names.push(s.name));
+  const title = "Class income — " + d.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+  const sum = XLSX.utils.aoa_to_sheet([[title], [], ["Class", "Attendances", "Cash", "Online", "Total"], ...names.map(n => [n])]);
+  names.forEach((n, i) => {
+    const r = i + 4, A = `A${r}`;
+    sum[`B${r}`] = { t: "n", f: `COUNTIFS(${ref("D")},${A},${ref("F")},"Yes")` };
+    sum[`C${r}`] = { t: "n", z: fmt, f: `SUMIFS(${ref("H")},${ref("D")},${A},${ref("G")},"Cash")` };
+    sum[`D${r}`] = { t: "n", z: fmt, f: `SUMIFS(${ref("H")},${ref("D")},${A},${ref("G")},"Online")` };
+    sum[`E${r}`] = { t: "n", z: fmt, f: `C${r}+D${r}` };
+  });
+  const last = names.length + 3, tr = last + 1;
+  sum[`A${tr}`] = { t: "s", v: "Total" };
+  ["B", "C", "D", "E"].forEach(c =>
+    sum[`${c}${tr}`] = { t: "n", f: `SUM(${c}4:${c}${last})`, ...(c === "B" ? {} : { z: fmt }) });
+  sum["!ref"] = `A1:E${tr}`;
+  sum["!cols"] = [{ wch: 20 }, { wch: 12 }, { wch: 11 }, { wch: 11 }, { wch: 11 }];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sum, "Summary");
+  XLSX.utils.book_append_sheet(wb, reg, S);
+  const buf = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+  try {
+    await graph(itemPath(path) + "/content?@microsoft.graph.conflictBehavior=fail",
+      { method: "PUT", body: buf, contentType: "application/octet-stream" });
+    return true;
+  } catch (e) {
+    if (e.status === 409) return false;   // another device made it a moment ago
+    throw e;
+  }
+}
+
+/* Add rows to the month's table. The first save of the month writes the rows and turns them into the table. */
+async function addRows(path, rows) {
+  const book = itemPath(path) + "/workbook";
+  try {
+    await graph(book + `/tables('${encodeURIComponent(CONFIG.tableName)}')/rows`,
+      { method: "POST", body: JSON.stringify({ values: rows }) });
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    const end = rows.length + 1, ws = book + `/worksheets('${encodeURIComponent(CONFIG.sheetName)}')`;
+    await graph(ws + `/range(address='A2:H${end}')`, { method: "PATCH", body: JSON.stringify({ values: rows }) });
+    await graph(ws + `/range(address='H2:H${end}')`, { method: "PATCH",
+      body: JSON.stringify({ numberFormat: rows.map(() => [CONFIG.currency + "#,##0.00"]) }) });
+    const t = await (await graph(book + "/tables/add", { method: "POST",
+      body: JSON.stringify({ address: `'${CONFIG.sheetName}'!A1:H${end}`, hasHeaders: true }) })).json();
+    await graph(book + `/tables/${encodeURIComponent(t.id)}`, { method: "PATCH",
+      body: JSON.stringify({ name: CONFIG.tableName }) });
+  }
 }
 async function loadClasses() {
   if (DEMO) return parseText(DEMO_FILE);
@@ -353,7 +475,9 @@ function render() {
 function updateTotals() {
   const on = students.filter(n => state[n].on);
   const online = on.filter(n => state[n].online).length;
-  $("totals").innerHTML = `<b>${on.length}</b> of ${students.length} present · ${on.length - online} cash · ${online} online`;
+  const price = priceFor(current);
+  const inc = price === null ? "no price set" : `<b>${money(on.length * price)}</b>`;
+  $("totals").innerHTML = `<b>${on.length}</b> of ${students.length} present · ${on.length - online} cash · ${online} online · ${inc}`;
   $("saveBtn").disabled = on.length === 0;
 }
 function persistDraft() {
@@ -386,27 +510,33 @@ $("saveBtn").addEventListener("click", async () => {
   if (prev && !confirm(`You already saved ${current} today at ${prev.time} (${prev.count} students). Save again? (This adds new rows.)`)) return;
   if (!prev && !isToday(current) && Object.keys(classes).length > 1 &&
       !confirm(`${current} isn't normally on a ${t.day}. Save it anyway?`)) return;
+  const price = priceFor(current);
+  if (price === null && !confirm(`No price is set for ${current} in the student list, so no amounts will be recorded. Save anyway?`)) return;
 
   const rows = students
     .filter(n => state[n].on || CONFIG.logAbsentees)
     .map(n => state[n].on
-      ? [t.iso, t.day, t.time, current, n, "Yes", state[n].online ? "Online" : "Cash"]
-      : [t.iso, t.day, t.time, current, n, "No", ""]);
+      ? [t.iso, t.day, t.time, current, n, "Yes", state[n].online ? "Online" : "Cash", price ?? ""]
+      : [t.iso, t.day, t.time, current, n, "No", "", ""]);
 
   const btn = $("saveBtn"); btn.disabled = true; btn.textContent = "Saving…";
+  let path = monthFilePath();
   try {
     if (DEMO) {
-      alert("Demo mode — these rows would be added:\n\n" + rows.map(r => r.join(" | ")).join("\n"));
+      alert(`Demo mode — these rows would be added to "${fileName(path)}":\n\n` + rows.map(r => r.join(" | ")).join("\n"));
     } else {
-      await graph(itemPath(CONFIG.attendancePath) + `/workbook/tables('${encodeURIComponent(CONFIG.tableName)}')/rows`,
-        { method: "POST", body: JSON.stringify({ values: rows }) });
+      ({ path } = await ensureMonthFile());   // in case the app was left open into a new month
+      await addRows(path, rows);
     }
     const count = rows.filter(r => r[5] === "Yes").length;
+    const total = price === null ? "" : ` · ${money(count * price)}`;
     store.set(savedKey(), { count, time: t.time });
-    showMsg(`✓ Saved ${count} student${count === 1 ? "" : "s"} for ${esc(current)}, ${esc(t.long)} at ${t.time}.`, "okmsg");
+    showMsg(`✓ Saved ${count} student${count === 1 ? "" : "s"}${total} for ${esc(current)}, ${esc(t.long)} at ${t.time}` +
+      ` to ${esc(fileName(path))}.`, "okmsg");
     renderTabs();
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (e) {
+    store.del("monthFile-" + path);   // check the file again on the next try
     showMsg("Couldn't save: " + esc(e.message) + "<br>Your ticks are kept on this device — try again.", "err");
     window.scrollTo({ top: 0, behavior: "smooth" });
   } finally {
@@ -444,14 +574,23 @@ async function start() {
       $("acctBtn").textContent = "Demo";
     }
     showMsg("Loading student list…");
-    classes = await loadClasses();
+    ({ classes, prices } = await loadClasses());
     const names = Object.keys(classes);
     if (!names.some(n => classes[n].length)) throw new Error("The student list file is empty.");
     const remembered = store.get("lastClass-" + t.iso, null);
     selectClass(remembered && classes[remembered] ? remembered : pickDefaultClass(names));
-    if (DEMO) showMsg("Demo mode with sample names — follow the setup guide to connect your OneDrive.");
+    if (DEMO) return showMsg("Demo mode with sample names — follow the setup guide to connect your OneDrive.");
   } catch (e) {
-    showMsg("Problem: " + esc(e.message) + '<br><button class="btn sec" onclick="location.reload()">Try again</button>', "err");
+    return showMsg("Problem: " + esc(e.message) + '<br><button class="btn sec" onclick="location.reload()">Try again</button>', "err");
+  }
+  // First time the app is opened this month: make the month's spreadsheet.
+  try {
+    const { path, created } = await ensureMonthFile();
+    if (created) showMsg(`✓ Started a new spreadsheet for ${esc(new Date().toLocaleDateString("en-GB", { month: "long", year: "numeric" }))}: ` +
+      `<b>${esc(fileName(path))}</b>`, "okmsg");
+  } catch (e) {
+    showMsg("Couldn't create this month's spreadsheet: " + esc(e.message) +
+      "<br>You can still tick students. The app will try again when you save.", "err");
   }
 }
 start();
